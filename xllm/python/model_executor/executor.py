@@ -47,9 +47,9 @@ def _create_attention_backend(
     config = config or {}
     model_type = config.get("model_type", "")
     if model_type == "deepseek_v4" and current_platform.is_npu():
-        from xllm.python.attention.dsa_attention import DsaAttentionBackend
+        from xllm.python.attention.csa_attention import CsaAttentionBackend
 
-        return DsaAttentionBackend(
+        return CsaAttentionBackend(
             compress_ratios=list(config.get("compress_ratios", [])),
             window_size=int(config.get("window_size", 128)),
             n_layers=int(config.get("n_layers", config.get("num_hidden_layers", 0))),
@@ -114,9 +114,7 @@ class ModelExecutor:
         first_parameter = next(model.parameters())
         device = first_parameter.device
         self._num_attention_layers = len(attention_layers)
-        self.attention_backend = _create_attention_backend(
-            first_attention, device, first_parameter.dtype, config
-        )
+        self.attention_backend = _create_attention_backend(first_attention, device, first_parameter.dtype, config)
 
         execution_model = model.model
         self.eager_runner = EagerRunner(execution_model, self.attention_backend, device)

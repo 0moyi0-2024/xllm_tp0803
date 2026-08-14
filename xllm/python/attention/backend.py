@@ -44,8 +44,8 @@ class LayerCache:
     index: torch.Tensor | None = None
     conv: torch.Tensor | None = None
     ssm: torch.Tensor | None = None
-    # DeepSeek-V4 DSA cache slots. Generic models leave these as None; the
-    # tuple order is shared with PyExecutorImpl::bind_kv_caches.
+    # DeepSeek-V4 compressed-attention cache slots. Generic models leave these
+    # as None; the tuple order is shared with PyExecutorImpl::bind_kv_caches.
     swa: torch.Tensor | None = None
     compress_kv_state: torch.Tensor | None = None
     compress_score_state: torch.Tensor | None = None
@@ -105,6 +105,7 @@ class AttentionMetadata(Protocol):
     max_query_len: int
     max_seq_len: int
     multi_block_tables: Sequence[torch.Tensor | None]
+    # Legacy C++/pybind DSAMetadata field names retained for ABI compatibility.
     dsa_metadata: object | None
     dsa_positions: torch.Tensor | None
     dsa_cos_sin: torch.Tensor | None
@@ -140,7 +141,7 @@ class MlaIndexContext:
 
 
 @dataclass(frozen=True)
-class DsaIndexContext:
+class CsaIndexContext:
     """Per-forward cache and metadata view consumed by the DSV4 indexer."""
 
     index_cache: torch.Tensor

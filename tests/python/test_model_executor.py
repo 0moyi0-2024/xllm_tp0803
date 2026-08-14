@@ -164,10 +164,10 @@ class TestCreateAttentionBackend:
         "xllm.python.model_executor.executor.current_platform.is_npu",
         return_value=True,
     )
-    def test_deepseek_v4_creates_dsa_backend(self, _mock_is_npu):
+    def test_deepseek_v4_creates_csa_backend(self, _mock_is_npu):
         attn = _make_attention_layer(head_dim=512)
-        module = types.ModuleType("xllm.python.attention.dsa_attention")
-        module.DsaAttentionBackend = StubAttentionBackend
+        module = types.ModuleType("xllm.python.attention.csa_attention")
+        module.CsaAttentionBackend = StubAttentionBackend
         config = {
             "model_type": "deepseek_v4",
             "compress_ratios": [1, 4, 128],
@@ -179,9 +179,7 @@ class TestCreateAttentionBackend:
             "qk_rope_head_dim": 64,
         }
         with patch.dict(sys.modules, {module.__name__: module}):
-            backend = _create_attention_backend(
-                attn, torch.device("npu"), torch.bfloat16, config
-            )
+            backend = _create_attention_backend(attn, torch.device("npu"), torch.bfloat16, config)
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["attn_head_dim"] == 512
@@ -634,9 +632,7 @@ class TestNormalizeLayerCaches:
         ) == tensors
 
     def test_empty_deepseek_v4_slots_are_normalized_to_none(self):
-        cache = normalize_layer_caches(
-            [(torch.ones(1), torch.ones(1), *(torch.empty(0),) * 9)]
-        )[0]
+        cache = normalize_layer_caches([(torch.ones(1), torch.ones(1), *(torch.empty(0),) * 9)])[0]
 
         assert cache.key is not None
         assert cache.value is not None
