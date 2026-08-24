@@ -245,6 +245,12 @@ def test_dynamic_linear_preserves_v3_and_v4_weight_layout_contracts(
     monkeypatch.setattr(
         deepseek_v32.kernels, "quant_matmul", fake_quant_matmul, raising=False
     )
+    monkeypatch.setattr(
+        deepseek_v32.kernels,
+        "prepare_quant_weight",
+        lambda weight: weight.transpose(0, 1).contiguous(),
+        raising=False,
+    )
     x = torch.ones((2, 3), dtype=torch.int8)
     pertoken = torch.ones((2,), dtype=torch.float32)
 

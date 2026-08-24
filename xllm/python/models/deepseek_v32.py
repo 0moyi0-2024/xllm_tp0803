@@ -463,9 +463,8 @@ class W8A8DynamicLinear(nn.Module):
         if not bool(torch.all(self.weight_offset == 0)):
             raise ValueError("W8A8DynamicLinear requires symmetric INT8 weights with zero weight_offset")
         if self.transpose_weight_after_loading and not self._weight_is_transposed:
-            self.weight.data = self.weight.data.transpose(0, 1).contiguous()
+            self.weight.data = kernels.prepare_quant_weight(self.weight.data)
             self._weight_is_transposed = True
-        self.weight.data = kernels.prepare_quant_weight(self.weight.data)
         self.weight_scale.data = self.weight_scale.data.flatten().contiguous()
         self.weight_offset.data = self.weight_offset.data.flatten().contiguous()
 
