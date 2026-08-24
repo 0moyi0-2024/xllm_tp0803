@@ -40,7 +40,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from xllm.python.attention.dsa_attention import (
+from xllm.python.attention.csa_attention import (
     _get_layer_cache_tensor,
     _scatter_by_slot,
 )
