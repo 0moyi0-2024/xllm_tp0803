@@ -34,10 +34,13 @@ linear / MLP / MoE / YaRN-RoPE / weight-loader primitives from
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from pathlib import Path
+import os
 import threading
 from typing import Any
 
 import torch
+import torch_npu
 import torch.nn as nn
 
 from xllm.python.attention.csa_attention import (
@@ -70,6 +73,16 @@ try:
     from xllm.python import kernels
 except Exception:  # pragma: no cover - kernels need the compiled lib
     kernels = None  # type: ignore[assignment]
+
+
+def _dump_dsv4_tensor(dump_dir: str | None, name: str, tensor: torch.Tensor) -> None:
+    """Dump an opt-in CPU snapshot for Python/C++ layer comparison."""
+    if not dump_dir or tensor is None:
+        return
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0").replace(",", "_")
+    rank_dir = Path(dump_dir) / f"rank_{visible}"
+    rank_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(tensor.detach().to("cpu").contiguous(), rank_dir / f"{name}.pt")
 
 
 def _pick(d: dict, *keys: str, default: Any = None) -> Any:
@@ -1169,6 +1182,11 @@ class DeepseekV4MoE(nn.Module):
         self.start_expert_id = ep_rank * self.num_experts_per_rank
         inter_local = cfg.moe_intermediate_size // self.moe_tp_size
         self.inter_local = inter_local
+        # DSV4 Flash checkpoints use W4A8_DYNAMIC routed experts.  The packed
+        # storage shape is discovered from the checkpoint in load_weights;
+        # keep expert tensors empty until then to avoid allocating the W8A8
+        # fallback shape for all 43 layers.
+        self.w4a8_dynamic = False
 
         # Gate weight [n_total_experts, hidden] float32 (replicated, not sharded).
         self.gate = nn.Linear(cfg.hidden_size, cfg.n_routed_experts, bias=False, dtype=torch.float32, device=device)
@@ -1197,17 +1215,17 @@ class DeepseekV4MoE(nn.Module):
         # (not all n_routed_experts). Mirrors C++ FusedMoEImpl (fused_moe.cpp:605-624).
         nepr = self.num_experts_per_rank
         self.experts_w13 = nn.Parameter(
-            torch.empty(nepr, 2 * inter_local, cfg.hidden_size, dtype=torch.int8, device=device),
-            requires_grad=False,
+            torch.empty(0, dtype=torch.int8, device=device), requires_grad=False
         )
         self.experts_w2 = nn.Parameter(
-            torch.empty(nepr, cfg.hidden_size, inter_local, dtype=torch.int8, device=device),
-            requires_grad=False,
+            torch.empty(0, dtype=torch.int8, device=device), requires_grad=False
         )
-        self.register_buffer("experts_w13_scale", torch.empty(nepr, 2 * inter_local, 1, dtype=torch.float32, device=device))
-        self.register_buffer("experts_w13_offset", torch.zeros(nepr, 2 * inter_local, 1, dtype=torch.float32, device=device))
-        self.register_buffer("experts_w2_scale", torch.empty(nepr, cfg.hidden_size, 1, dtype=torch.float32, device=device))
-        self.register_buffer("experts_w2_offset", torch.zeros(nepr, cfg.hidden_size, 1, dtype=torch.float32, device=device))
+        self.register_buffer("experts_w13_scale", torch.empty(0, dtype=torch.float32, device=device))
+        self.register_buffer("experts_w13_offset", torch.empty(0, dtype=torch.float32, device=device))
+        self.register_buffer("experts_w2_scale", torch.empty(0, dtype=torch.float32, device=device))
+        self.register_buffer("experts_w2_offset", torch.empty(0, dtype=torch.float32, device=device))
+        self.register_buffer("experts_w13_scale_bias", torch.empty(0, dtype=torch.float32, device=device))
+        self.register_buffer("experts_w2_scale_bias", torch.empty(0, dtype=torch.float32, device=device))
 
         # Shared expert uses the orthogonal MoE TP group, matching C++
         # FusedMoEImpl. skip_tp_reduce keeps collective ordering in this class.
@@ -1224,13 +1242,47 @@ class DeepseekV4MoE(nn.Module):
         )
 
     def process_weights_after_loading(self) -> None:
-        # Transpose [expert, out, in] -> [expert, in, out] (matching C++
-        # ensure_group_gemm_weight_layout). NO NZ — C++ forward_expert path
-        # does not call maybe_trans_nz; op-plugin handles format internally.
-        self.experts_w13.data = self.experts_w13.data.transpose(1, 2).contiguous()
-        self.experts_w2.data = self.experts_w2.data.transpose(1, 2).contiguous()
-        self.experts_w13_scale.data = self.experts_w13_scale.data.squeeze(-1).contiguous()
-        self.experts_w2_scale.data = self.experts_w2_scale.data.squeeze(-1).contiguous()
+        if self.w4a8_dynamic:
+            # Match FusedMoEImpl::preprocess_w4a8_dynamic_weights.  Ascend
+            # stores each W4 output pair in one int8 row; after transpose the
+            # operator consumes NZ/INT32 packed weights and int64 bit-cast
+            # per-channel scales plus the summed scale_bias.
+            import torch_npu
+
+            def _pack(weight: torch.Tensor) -> torch.Tensor:
+                weight = torch_npu.npu_format_cast(
+                    weight.transpose(1, 2).contiguous(), 29
+                )
+                return weight.view(torch.int32).contiguous()
+
+            def _scale(scale: torch.Tensor) -> torch.Tensor:
+                # Native preprocessing bit-casts FP32 bits into int64 slots;
+                # doing the reinterpretation on CPU avoids backend-specific
+                # restrictions on view(dtype) for NPU tensors.
+                cpu = scale.transpose(1, 2).contiguous().to("cpu")
+                bits = cpu.view(torch.int32).to(torch.int64)
+                return bits.to(scale.device).contiguous()
+
+            self.experts_w13.data = _pack(self.experts_w13)
+            self.experts_w2.data = _pack(self.experts_w2)
+            self.experts_w13_scale.data = _scale(self.experts_w13_scale)
+            self.experts_w2_scale.data = _scale(self.experts_w2_scale)
+            self.experts_w13_scale_bias.data = (
+                self.experts_w13_scale_bias.transpose(1, 2)
+                .contiguous()
+                .sum(1)
+            )
+            self.experts_w2_scale_bias.data = (
+                self.experts_w2_scale_bias.transpose(1, 2)
+                .contiguous()
+                .sum(1)
+            )
+        else:
+            # W8A8 grouped path: [expert, out, in] -> [expert, in, out].
+            self.experts_w13.data = self.experts_w13.data.transpose(1, 2).contiguous()
+            self.experts_w2.data = self.experts_w2.data.transpose(1, 2).contiguous()
+            self.experts_w13_scale.data = self.experts_w13_scale.data.squeeze(-1).contiguous()
+            self.experts_w2_scale.data = self.experts_w2_scale.data.squeeze(-1).contiguous()
         self.shared_experts.gate_up_proj.process_weights_after_loading()
         self.shared_experts.down_proj.process_weights_after_loading()
 
@@ -1279,14 +1331,60 @@ class DeepseekV4MoE(nn.Module):
             topk_weights = topk_weights * local_mask.to(topk_weights.dtype)
 
         # 3) Expert computation with pre-selected routing (EP-sharded).
-        routed_out = kernels.grouped_moe_with_selected_experts(
-            hidden, topk_weights, topk_idx.to(torch.int32),
-            self.experts_w13, self.experts_w2,
-            self.experts_w13_scale, self.experts_w2_scale,
-            self.experts_w13_offset, self.experts_w2_offset,
-            self.num_total_experts, self.start_expert_id, self.num_experts_per_rank,
-            self.cfg.swiglu_limit,
-        )
+        if self.w4a8_dynamic:
+            # W4A8_DYNAMIC uses the same two grouped GEMMs as C++
+            # forward_expert: W4 GMM1 -> SwiGLU -> dynamic int8 -> W4 GMM2.
+            sorted_hidden, expanded_row_idx, group_list, per_token = torch_npu.npu_moe_init_routing_v2(
+                hidden,
+                topk_idx.to(torch.int32),
+                scale=None,
+                active_num=hidden.size(0) * topk_idx.size(-1),
+                expert_num=self.num_total_experts,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[self.start_expert_id, self.start_expert_id + self.num_experts_per_rank],
+                # Keep expanded activations in model dtype; C++ W4A8 path
+                # performs dynamic quantization explicitly after dispatch.
+                quant_mode=-1,
+            )
+            sorted_hidden_i8, input_scale = kernels.dynamic_quant(sorted_hidden)
+            group_list = group_list[: self.num_experts_per_rank].to(torch.int64)
+            gemm1 = torch.ops.npu.npu_grouped_matmul(
+                x=[sorted_hidden_i8], weight=[self.experts_w13],
+                bias=[self.experts_w13_scale_bias], scale=[self.experts_w13_scale],
+                per_token_scale=[input_scale], split_item=2, group_type=0,
+                group_list_type=1, group_list=group_list, output_dtype=torch.bfloat16,
+            )[0]
+            gate, up = gemm1.chunk(2, dim=-1)
+            limit = self.cfg.swiglu_limit
+            if 0.0 < limit < 1_000_000.0:
+                gate = gate.clamp_max(limit)
+                up = up.clamp(min=-limit, max=limit)
+            act = torch_npu.npu_silu(gate) * up
+            act_i8, act_scale = kernels.dynamic_quant(act)
+            gemm2 = torch.ops.npu.npu_grouped_matmul(
+                x=[act_i8], weight=[self.experts_w2],
+                bias=[self.experts_w2_scale_bias], scale=[self.experts_w2_scale],
+                per_token_scale=[act_scale], split_item=2, group_type=0,
+                group_list_type=1, group_list=group_list, output_dtype=hidden.dtype,
+            )[0]
+            local_mask = (topk_idx >= self.start_expert_id) & (
+                topk_idx < self.start_expert_id + self.num_experts_per_rank
+            )
+            routed_out = torch_npu.npu_moe_token_unpermute(
+                permuted_tokens=gemm2,
+                sorted_indices=expanded_row_idx.abs(),
+                probs=(topk_weights * local_mask).to(gemm2.dtype),
+            )
+        else:
+            routed_out = kernels.grouped_moe_with_selected_experts(
+                hidden, topk_weights, topk_idx.to(torch.int32),
+                self.experts_w13, self.experts_w2,
+                self.experts_w13_scale, self.experts_w2_scale,
+                self.experts_w13_offset, self.experts_w2_offset,
+                self.num_total_experts, self.start_expert_id, self.num_experts_per_rank,
+                self.cfg.swiglu_limit,
+            )
         # 4) Shared experts + C++-ordered TP/EP reductions.
         shared_out = self.shared_experts(hidden)
 
@@ -1411,6 +1509,8 @@ class DeepseekV4Model(nn.Module):
     def __init__(self, cfg: DeepseekV4Config, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
         self.cfg = cfg
+        self._dump_dir = os.environ.get("XLLM_DSV4_DUMP_DIR")
+        self._dump_call_id = 0
         if cfg.cp_size > 1:
             raise NotImplementedError(
                 "DeepSeek-V4 Python CP is reserved for the CP context PR"
@@ -1498,8 +1598,8 @@ class DeepseekV4Model(nn.Module):
         backend.attach_rope_tables(
             positions, self.rotary.cos_sin_cache,
             graph_bt_cols=graph_bt_cols,
-            c4_cos_sin=self.compress_rotary_c4.cos_sin_cache,
-            c128_cos_sin=self.compress_rotary_c128.cos_sin_cache,
+            csa_cos_sin=self.compress_rotary_c4.cos_sin_cache,
+            hca_cos_sin=self.compress_rotary_c128.cos_sin_cache,
             metadata=metadata,
         )
 
@@ -1521,7 +1621,13 @@ class DeepseekV4Model(nn.Module):
         return y.to(x.dtype)
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        dump_call_id = self._dump_call_id
+        self._dump_call_id += 1
+        dump_prefix = f"call_{dump_call_id:04d}"
+        _dump_dsv4_tensor(self._dump_dir, f"{dump_prefix}_input_ids", input_ids)
+        _dump_dsv4_tensor(self._dump_dir, f"{dump_prefix}_positions", positions)
         hidden = self.embed_tokens(input_ids)
+        _dump_dsv4_tensor(self._dump_dir, f"{dump_prefix}_embedding", hidden)
         positions = positions.to(torch.int64).contiguous()
         cos_sin_cache = self.rotary.cos_sin_cache
         context = get_forward_context()
@@ -1529,6 +1635,11 @@ class DeepseekV4Model(nn.Module):
         metadata = context.metadata
         self.attach_rope_tables_to_backend(backend, positions, metadata=metadata)
         prepare_dsa = getattr(backend, "prepare_dsa_metadata_for_forward", None)
+        if prepare_dsa is None:
+            # The eager CSA backend exposes the same builder under its
+            # concrete interface name; keep both names compatible with the
+            # C++-aligned DSV4 model contract.
+            prepare_dsa = getattr(backend, "prepare_csa_metadata_for_forward", None)
         if prepare_dsa is not None:
             prepare_dsa(metadata)
         if self.cfg.cp_size > 1:
@@ -1561,10 +1672,14 @@ class DeepseekV4Model(nn.Module):
                 layer_cos_sin_cache,
                 input_ids,
             )
+            _dump_dsv4_tensor(
+                self._dump_dir, f"{dump_prefix}_layer_{layer_id:02d}", hidden
+            )
             record_layer_event(layer_id)
         # hc_head: merge the hc_mult streams back into a single hidden vector.
         merged = self._hc_head(residual if residual is not None else hidden)
         hidden = self.norm(merged, None)
+        _dump_dsv4_tensor(self._dump_dir, f"{dump_prefix}_final_hidden", hidden)
         return hidden
 
 
@@ -1809,10 +1924,66 @@ class DeepseekV4ForCausalLM(PyModelBase):
         w2 = self.get_parameter(pm + "mlp.experts_w2")
         w13_scale = self.get_buffer(pm + "mlp.experts_w13_scale")
         w2_scale = self.get_buffer(pm + "mlp.experts_w2_scale")
+        w13_offset = self.get_buffer(pm + "mlp.experts_w13_offset")
+        w2_offset = self.get_buffer(pm + "mlp.experts_w2_offset")
+        w13_scale_bias = self.get_buffer(pm + "mlp.experts_w13_scale_bias")
+        w2_scale_bias = self.get_buffer(pm + "mlp.experts_w2_scale_bias")
+        probe = ck + f"ffn.experts.{start}."
+        probe_w1 = loader.load_tensor(probe + "w1.weight")
+        # W4A8 stores two 4-bit output values per int8 row.  The checkpoint
+        # therefore has half as many physical rows as the logical expert
+        # intermediate size; W8A8 has one row per logical output value.
+        is_w4a8 = probe_w1.shape[0] * 2 == cfg.moe_intermediate_size
+        mlp.w4a8_dynamic = is_w4a8
+        device = w13.device
+        if is_w4a8:
+            w13.data = torch.empty(
+                nepr, cfg.moe_intermediate_size // tp, cfg.hidden_size,
+                dtype=torch.int8, device=device
+            )
+            w2.data = torch.empty(
+                nepr, cfg.hidden_size // 2, cfg.moe_intermediate_size // tp,
+                dtype=torch.int8, device=device
+            )
+            w13_scale.data = torch.empty(
+                nepr, 2 * (cfg.moe_intermediate_size // tp), 1,
+                dtype=torch.float32, device=device
+            )
+            w2_scale.data = torch.empty(
+                nepr, cfg.hidden_size, 1, dtype=torch.float32, device=device
+            )
+            w13_offset.data = torch.empty_like(w13_scale)
+            w2_offset.data = torch.empty_like(w2_scale)
+            w13_scale_bias.data = torch.empty(
+                nepr, 2 * (cfg.moe_intermediate_size // tp), 1,
+                dtype=torch.float32, device=device
+            )
+            sb2 = loader.load_tensor(probe + "w2.scale_bias")
+            w2_scale_bias.data = torch.empty(
+                nepr, *sb2.shape, dtype=torch.float32, device=device
+            )
+        else:
+            inter_local = cfg.moe_intermediate_size // tp
+            w13.data = torch.empty(
+                nepr, 2 * inter_local, cfg.hidden_size,
+                dtype=torch.int8, device=device
+            )
+            w2.data = torch.empty(
+                nepr, cfg.hidden_size, inter_local,
+                dtype=torch.int8, device=device
+            )
+            w13_scale.data = torch.empty(
+                nepr, 2 * inter_local, 1, dtype=torch.float32, device=device
+            )
+            w2_scale.data = torch.empty(
+                nepr, cfg.hidden_size, 1, dtype=torch.float32, device=device
+            )
+            w13_offset.data = torch.zeros_like(w13_scale)
+            w2_offset.data = torch.zeros_like(w2_scale)
         for local_idx in range(nepr):
             global_id = start + local_idx
             e = ck + f"ffn.experts.{global_id}."
-            w1 = loader.load_tensor(e + "w1.weight")
+            w1 = probe_w1 if local_idx == 0 else loader.load_tensor(e + "w1.weight")
             w3 = loader.load_tensor(e + "w3.weight")
             w13_j = torch.cat([w1, w3], dim=0)
             w2_j = loader.load_tensor(e + "w2.weight")
@@ -1827,9 +1998,18 @@ class DeepseekV4ForCausalLM(PyModelBase):
                 s13 = torch.cat([s1, s3], dim=0)
                 if tp > 1:
                     s13 = loader.shard(s13, dim=0, world=tp, rank=tp_rank)
-                w13_scale[local_idx].copy_(s13[:w13_j.size(0)])
+                w13_scale[local_idx].copy_(s13)
+            if is_w4a8:
+                sb1 = loader.load_tensor(e + "w1.scale_bias")
+                sb3 = loader.load_tensor(e + "w3.scale_bias")
+                sb13 = torch.cat([sb1, sb3], dim=0)
+                if tp > 1:
+                    sb13 = loader.shard(sb13, dim=0, world=tp, rank=tp_rank)
+                w13_scale_bias[local_idx].copy_(sb13)
             if _has(e + "w2.weight_scale"):
                 w2_scale[local_idx].copy_(loader.load_tensor(e + "w2.weight_scale"))
+            if is_w4a8:
+                w2_scale_bias[local_idx].copy_(loader.load_tensor(e + "w2.scale_bias"))
         # Shared experts: checkpoint has w1/w2/w3 (W8A8 dynamic), fuse w1+w3 -> gate_up_proj.
         se = ck + "ffn.shared_experts."
         if _has(se + "w1.weight"):
