@@ -24,6 +24,8 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -757,6 +759,9 @@ class DeepseekV4ModelImpl
     auto inputs_embeds = input_params.embedding.input_embedding;
     torch::Tensor h =
         inputs_embeds.defined() ? inputs_embeds : embed_tokens_(tokens);
+    const int64_t dump_call_id = dump_call_id_++;
+    maybe_dump_tensor(
+        h, "call_" + std::to_string(dump_call_id) + "_embedding");
 
     if (h.dim() == 2) {
       h = h.unsqueeze(1).repeat({1, hc_mult_, 1});
@@ -990,6 +995,10 @@ class DeepseekV4ModelImpl
                      kv_caches[i],
                      modified_input_params,
                      tokens);
+      maybe_dump_tensor(
+          h,
+          "call_" + std::to_string(dump_call_id) + "_layer_" +
+              (i < 10 ? "0" : "") + std::to_string(i));
       const int32_t capture_layer = static_cast<int32_t>(i + 1);
       if (aux_capture_.should_capture(capture_layer)) {
         torch::Tensor captured = h.dim() == 3 ? h.mean(/*dim=*/1) : h;
@@ -1021,6 +1030,9 @@ class DeepseekV4ModelImpl
     }
     h = hc_head(h);
     auto [hidden_states, residual_out] = norm_(h, std::nullopt);
+    maybe_dump_tensor(
+        hidden_states,
+        "call_" + std::to_string(dump_call_id) + "_final_hidden");
     if (aux_capture_.enabled()) {
       return aux_capture_.finalize(hidden_states, residual_out);
     }
@@ -1033,6 +1045,25 @@ class DeepseekV4ModelImpl
   }
 
  private:
+  void maybe_dump_tensor(const torch::Tensor& tensor,
+                         const std::string& name) const {
+    const char* dump_root = std::getenv("XLLM_DSV4_DUMP_DIR");
+    if (dump_root == nullptr || dump_root[0] == '\0' ||
+        parallel_args_.rank() != 0 || !tensor.defined()) {
+      return;
+    }
+    try {
+      const std::filesystem::path rank_dir =
+          std::filesystem::path(dump_root) / "rank_0";
+      std::filesystem::create_directories(rank_dir);
+      torch::save(tensor.detach().to(torch::kCPU).contiguous(),
+                  (rank_dir / (name + ".pt")).string());
+    } catch (const std::exception& error) {
+      LOG(WARNING) << "[DSV4][Dump] failed to write " << name << ": "
+                   << error.what();
+    }
+  }
+
   static c10::optional<torch::Tensor> as_optional_tensor(
       const torch::Tensor& tensor) {
     if (tensor.defined() && tensor.numel() > 0) {
@@ -1905,6 +1936,7 @@ class DeepseekV4ModelImpl
   FlashComm1Options flash_comm1_options_;
 
   AuxHiddenCapture aux_capture_;
+  mutable int64_t dump_call_id_ = 0;
 
   // DSA cache group info: built once at model init from compress_ratios
   // caches_info_[layer_id] = vector of DSACacheInfo for each cache in that
