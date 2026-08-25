@@ -15,6 +15,12 @@ limitations under the License.
 
 #include "deepseek_v4_decoder_layer.h"
 
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
+
 #include <glog/logging.h>
 
 #include "common/flash_comm1_context.h"
@@ -23,6 +29,39 @@ limitations under the License.
 
 namespace xllm {
 namespace layer {
+
+namespace {
+
+std::atomic<int64_t> g_dsv4_dump_call{0};
+thread_local int64_t g_dsv4_active_dump_call = -1;
+
+void dump_dsv4_internal(const torch::Tensor& tensor,
+                        const std::string& prefix,
+                        int32_t layer_id,
+                        const char* suffix) {
+  const char* root = std::getenv("XLLM_DSV4_DUMP_DIR");
+  const char* visible = std::getenv("ASCEND_RT_VISIBLE_DEVICES");
+  if (root == nullptr || root[0] == '\0' ||
+      (visible != nullptr && std::string(visible) != "0") ||
+      !tensor.defined()) {
+    return;
+  }
+  try {
+    const std::filesystem::path dir =
+        std::filesystem::path(root) / "rank_0";
+    std::filesystem::create_directories(dir);
+    std::ostringstream name;
+    name << prefix << "_layer_" << std::setw(2) << std::setfill('0')
+         << layer_id << "_" << suffix << ".pt";
+    torch::save(tensor.detach().to(torch::kCPU).contiguous(),
+                (dir / name.str()).string());
+  } catch (const std::exception& error) {
+    LOG(WARNING) << "[DSV4][Dump] failed to write layer " << layer_id << " "
+                 << suffix << ": " << error.what();
+  }
+}
+
+}  // namespace
 
 DeepseekV4DecoderLayerImpl::DeepseekV4DecoderLayerImpl(
     const ModelContext& context,
@@ -155,6 +194,14 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
     const std::optional<torch::Tensor>& input_ids) {
   (void)positions;
 
+  if (layer_id_ == 0) {
+    g_dsv4_active_dump_call = g_dsv4_dump_call.fetch_add(1);
+  }
+  std::ostringstream dump_prefix_stream;
+  dump_prefix_stream << "call_" << std::setw(4) << std::setfill('0')
+                     << g_dsv4_active_dump_call;
+  const std::string dump_prefix = dump_prefix_stream.str();
+
   residual = std::nullopt;
 
   CHECK(attn_metadata.dsa_metadata)
@@ -165,7 +212,11 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   auto residual_attn = x;
   auto [attn_input, post_attn, comb_attn] =
       hc_pre(x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_);
+  dump_dsv4_internal(
+      attn_input, dump_prefix, layer_id_, "attn_pre");
   attn_input = std::get<0>(attn_norm_->forward(attn_input));
+  dump_dsv4_internal(
+      attn_input, dump_prefix, layer_id_, "attn_input");
 
   if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
     attn_input = gather_sequence(attn_input, *fc1_ctx);
@@ -188,13 +239,19 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
                           attn_metadata.is_chunked_prefill,
                           compress_metadata);
   (void)attn_lse;
+  dump_dsv4_internal(
+      attn_output, dump_prefix, layer_id_, "attn_output");
   attn_input = attn_output;
   x = hc_post(attn_input, residual_attn, post_attn, comb_attn);
+  dump_dsv4_internal(
+      x, dump_prefix, layer_id_, "after_attn_hc");
 
   auto residual_ffn = x;
   auto [ffn_input, post_ffn, comb_ffn] =
       hc_pre(x, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_);
   ffn_input = std::get<0>(ffn_norm_->forward(ffn_input));
+  dump_dsv4_internal(
+      ffn_input, dump_prefix, layer_id_, "ffn_input");
 
   if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
     ffn_input = gather_sequence(ffn_input, *fc1_ctx);
@@ -236,6 +293,8 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   auto [topk_weights, topk_ids] = gate_->forward(ffn_input_2d, gate_input_ids);
   ffn_input = moe_mlp_->forward_with_selected_experts(
       ffn_input, topk_weights, topk_ids, input_params);
+  dump_dsv4_internal(
+      ffn_input, dump_prefix, layer_id_, "ffn_output");
 
   if (cp_bridge_ffn) {
     ffn_input = cp_ctx->shard_rows(ffn_input);
@@ -245,6 +304,8 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
     ffn_input = shard_sequence(ffn_input, *fc1_ctx);
   }
   x = hc_post(ffn_input, residual_ffn, post_ffn, comb_ffn);
+  dump_dsv4_internal(
+      x, dump_prefix, layer_id_, "layer_output");
 
   return x;
 }

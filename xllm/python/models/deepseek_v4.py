@@ -1439,6 +1439,8 @@ class DeepseekV4DecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
+        self._dump_dir: str | None = None
+        self._dump_prefix: str | None = None
         self.hc = DeepseekV4HyperConnection(cfg, dtype, device)
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.self_attn = DeepseekV4Attention(cfg, layer_id, dtype, device)
@@ -1477,11 +1479,28 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc.hc_attn_scale,
             self.hc.hc_attn_base,
         )
+        prefix = self._dump_prefix
+        if prefix is not None:
+            _dump_dsv4_tensor(
+                self._dump_dir, f"{prefix}_layer_{self.layer_id:02d}_attn_pre", attn_input
+            )
         attn_input = self.input_layernorm(attn_input)
+        if prefix is not None:
+            _dump_dsv4_tensor(
+                self._dump_dir, f"{prefix}_layer_{self.layer_id:02d}_attn_input", attn_input
+            )
         attn_output = self.self_attn(attn_input, positions, cos_sin_cache)
+        if prefix is not None:
+            _dump_dsv4_tensor(
+                self._dump_dir, f"{prefix}_layer_{self.layer_id:02d}_attn_output", attn_output
+            )
         hidden = self.hc.hc_post(
             attn_output, residual_attn, post_attn, comb_attn
         )
+        if prefix is not None:
+            _dump_dsv4_tensor(
+                self._dump_dir, f"{prefix}_layer_{self.layer_id:02d}_after_attn_hc", hidden
+            )
 
         residual_ffn = hidden
         ffn_input, post_ffn, comb_ffn = self.hc.hc_pre(
@@ -1491,14 +1510,26 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc.hc_ffn_base,
         )
         ffn_input = self.post_attention_layernorm(ffn_input)
+        if prefix is not None:
+            _dump_dsv4_tensor(
+                self._dump_dir, f"{prefix}_layer_{self.layer_id:02d}_ffn_input", ffn_input
+            )
         ffn_output = (
             self.mlp(ffn_input, input_ids)
             if isinstance(self.mlp, DeepseekV4MoE)
             else self.mlp(ffn_input)
         )
+        if prefix is not None:
+            _dump_dsv4_tensor(
+                self._dump_dir, f"{prefix}_layer_{self.layer_id:02d}_ffn_output", ffn_output
+            )
         hidden = self.hc.hc_post(
             ffn_output, residual_ffn, post_ffn, comb_ffn
         )
+        if prefix is not None:
+            _dump_dsv4_tensor(
+                self._dump_dir, f"{prefix}_layer_{self.layer_id:02d}_layer_output", hidden
+            )
         # Native C++ resets its optional residual at the start of every layer.
         return hidden, None
 
@@ -1665,6 +1696,8 @@ class DeepseekV4Model(nn.Module):
             select_layer_rope = getattr(backend, "select_dsa_layer_rope", None)
             if select_layer_rope is not None:
                 select_layer_rope(layer_id, layer_cos_sin_cache, metadata)
+            layer._dump_dir = self._dump_dir
+            layer._dump_prefix = dump_prefix
             hidden, residual = layer(
                 hidden,
                 residual,
