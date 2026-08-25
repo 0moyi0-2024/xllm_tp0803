@@ -26,9 +26,11 @@ limitations under the License.
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -760,8 +762,11 @@ class DeepseekV4ModelImpl
     torch::Tensor h =
         inputs_embeds.defined() ? inputs_embeds : embed_tokens_(tokens);
     const int64_t dump_call_id = dump_call_id_++;
-    maybe_dump_tensor(
-        h, "call_" + std::to_string(dump_call_id) + "_embedding");
+    std::ostringstream dump_prefix_stream;
+    dump_prefix_stream << "call_" << std::setw(4) << std::setfill('0')
+                       << dump_call_id;
+    const std::string dump_prefix = dump_prefix_stream.str();
+    maybe_dump_tensor(h, dump_prefix + "_embedding");
 
     if (h.dim() == 2) {
       h = h.unsqueeze(1).repeat({1, hc_mult_, 1});
@@ -995,10 +1000,8 @@ class DeepseekV4ModelImpl
                      kv_caches[i],
                      modified_input_params,
                      tokens);
-      maybe_dump_tensor(
-          h,
-          "call_" + std::to_string(dump_call_id) + "_layer_" +
-              (i < 10 ? "0" : "") + std::to_string(i));
+      maybe_dump_tensor(h, dump_prefix + "_layer_" + (i < 10 ? "0" : "") +
+                                   std::to_string(i));
       const int32_t capture_layer = static_cast<int32_t>(i + 1);
       if (aux_capture_.should_capture(capture_layer)) {
         torch::Tensor captured = h.dim() == 3 ? h.mean(/*dim=*/1) : h;
@@ -1030,9 +1033,7 @@ class DeepseekV4ModelImpl
     }
     h = hc_head(h);
     auto [hidden_states, residual_out] = norm_(h, std::nullopt);
-    maybe_dump_tensor(
-        hidden_states,
-        "call_" + std::to_string(dump_call_id) + "_final_hidden");
+    maybe_dump_tensor(hidden_states, dump_prefix + "_final_hidden");
     if (aux_capture_.enabled()) {
       return aux_capture_.finalize(hidden_states, residual_out);
     }
