@@ -478,7 +478,7 @@ class NpuPagedAttentionBackend(AttentionBackend):
     def execute_mla(
         self,
         q_latent: torch.Tensor,
-        q_pe: torch.Tensor,
+        q_pe: torch.Tensor | None,
         k_latent_3d: torch.Tensor | None,
         k_pe_3d: torch.Tensor | None,
         layer: "Attention",
@@ -516,7 +516,7 @@ class NpuPagedAttentionBackend(AttentionBackend):
                 )
             return self._mla_sparse(
                 q_latent, q_pe, nope_cache, rope_cache, topk,
-                self._block_table_i32, layer_id,
+                self._block_table_i32,
             )
         # NoPE path: latent only, no rope.
         if not cache_is_preprocessed:
@@ -527,7 +527,7 @@ class NpuPagedAttentionBackend(AttentionBackend):
             )
         return self._mla_sparse(
             q_latent, None, nope_cache, None, topk,
-            self._block_table_i32, layer_id,
+            self._block_table_i32,
         )
 
     def mla_preprocess_context(
@@ -2402,18 +2402,13 @@ class NpuPagedAttentionBackend(AttentionBackend):
     def _mla_sparse(
         self,
         q_latent: torch.Tensor,
-        q_pe: torch.Tensor,
+        q_pe: torch.Tensor | None,
         nope_cache: torch.Tensor,
-        rope_cache: torch.Tensor,
+        rope_cache: torch.Tensor | None,
         topk: torch.Tensor,
         block_table: torch.Tensor,
-        layer_id: int,
     ) -> torch.Tensor:
-        out = get_execution_buffer(
-            ("SFA_OUTPUT", layer_id) + tuple(q_latent.shape),
-            lambda: torch.empty_like(q_latent),
-        )
-        return kernels.sparse_flash_attention_out(
+        return kernels.sparse_flash_attention(
             q_latent,
             nope_cache,
             nope_cache,
@@ -2428,7 +2423,6 @@ class NpuPagedAttentionBackend(AttentionBackend):
             "TND",
             "PA_BSND",
             3,
-            out,
         )  # [T, H, kv_lora]
 
     # ------------------------------------------------------------------

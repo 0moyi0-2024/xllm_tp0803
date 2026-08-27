@@ -241,6 +241,81 @@ def test_npu_fake_tensor_and_mutation_contracts() -> None:
     )
 
 
+def test_npu_sparse_flash_attention_cann_contract() -> None:
+    """The sparse wrapper forwards CANN's MLA and NoPE arguments."""
+    _run_isolated_python(
+        """
+        import torch
+
+        from xllm.python.kernels_npu import sparse_attention
+
+        if not hasattr(torch.ops.npu, "npu_sparse_flash_attention"):
+            npu_library = torch.library.Library("npu", "FRAGMENT")
+            npu_library.define(
+                "npu_sparse_flash_attention(Tensor query, Tensor key, Tensor value, "
+                "Tensor sparse_indices, float scale_value, *, Tensor? block_table, "
+                "Tensor? actual_seq_lengths_query, Tensor? actual_seq_lengths_kv, "
+                "Tensor? query_rope, Tensor? key_rope, int sparse_block_size, "
+                "str layout_query, str layout_kv, int sparse_mode, int pre_tokens, "
+                "int next_tokens, int attention_mode, bool return_softmax_lse) -> "
+                "(Tensor, Tensor, Tensor)"
+            )
+
+        seen = []
+
+        def _sfa_cpu(
+            query, key, value, sparse_indices, scale_value,
+            block_table=None, actual_seq_lengths_query=None,
+            actual_seq_lengths_kv=None, query_rope=None, key_rope=None,
+            sparse_block_size=1, layout_query="BSND", layout_kv="BSND",
+            sparse_mode=3, pre_tokens=2**63 - 1, next_tokens=2**63 - 1,
+            attention_mode=0, return_softmax_lse=False,
+        ):
+            del key, value, sparse_indices, block_table
+            del actual_seq_lengths_query, actual_seq_lengths_kv
+            seen.append({
+                "scale": scale_value,
+                "query_rope": query_rope,
+                "key_rope": key_rope,
+                "sparse_block_size": sparse_block_size,
+                "layout_query": layout_query,
+                "layout_kv": layout_kv,
+                "sparse_mode": sparse_mode,
+                "attention_mode": attention_mode,
+                "return_softmax_lse": return_softmax_lse,
+            })
+            return (
+                query.new_empty(query.shape),
+                query.new_empty((0,)),
+                query.new_empty((0,)),
+            )
+
+        npu_cpu = torch.library.Library("npu", "IMPL", "CPU")
+        npu_cpu.impl("npu_sparse_flash_attention", _sfa_cpu)
+
+        query = torch.empty(2, 4, 16)
+        indices = torch.empty(2, 1, 8, dtype=torch.int32)
+        output = sparse_attention.sparse_flash_attention(
+            query, query, query, indices, None, None, None, None, None,
+            0.125, 1, "TND", "PA_BSND", 3,
+        )
+        assert output.shape == query.shape
+        assert seen == [{
+            "scale": 0.125,
+            "query_rope": None,
+            "key_rope": None,
+            "sparse_block_size": 1,
+            "layout_query": "TND",
+            "layout_kv": "PA_BSND",
+            "sparse_mode": 3,
+            "attention_mode": 2,
+            "return_softmax_lse": False,
+        }]
+        """,
+        kernel_package="kernels_npu",
+    )
+
+
 def test_cuda_fake_tensor_and_mutation_contracts() -> None:
     """Normalization and activation shapes traced without a GPU."""
     _run_isolated_python(

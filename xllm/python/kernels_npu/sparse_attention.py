@@ -231,23 +231,30 @@ def sparse_flash_attention(
 
     Returns:
         Attention output with the shape and dtype of ``query``.
+
+    The NPU implementation is provided by CANN through the torch_npu
+    operator. ``attention_mode=2`` selects absorbed MLA semantics, including
+    the NoPE case where both RoPE tensors are ``None``.
     """
-    return torch.ops.xllm_ops.sparse_flash_attention(
+    output, _, _ = torch.ops.npu.npu_sparse_flash_attention(
         query,
         key,
         value,
         sparse_indices,
-        block_table,
-        actual_seq_lengths_query,
-        actual_seq_lengths_kv,
-        query_rope,
-        key_rope,
         scale_value,
-        sparse_block_size,
-        layout_query,
-        layout_kv,
-        sparse_mode,
+        block_table=block_table,
+        actual_seq_lengths_query=actual_seq_lengths_query,
+        actual_seq_lengths_kv=actual_seq_lengths_kv,
+        query_rope=query_rope,
+        key_rope=key_rope,
+        sparse_block_size=sparse_block_size,
+        layout_query=layout_query,
+        layout_kv=layout_kv,
+        sparse_mode=sparse_mode,
+        attention_mode=2,
+        return_softmax_lse=False,
     )
+    return output
 
 
 def sparse_flash_attention_out(
